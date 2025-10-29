@@ -40,7 +40,7 @@ System umożliwia również rezerwację biurek i pomieszczeń oraz zapewnia peł
 
 ## Architektura systemu
 
-System składa się z czterech głównych warstw:
+System składa się z pięciu głównych warstw z wykorzystaniem protokołu MQTT:
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -52,24 +52,38 @@ System składa się z czterech głównych warstw:
                      │ HTTP/REST API
                      │
 ┌────────────────────┴────────────────────────────────────┐
-│                  WARSTWA BACKENDU                        │
+│              WARSTWA APLIKACJI (Backend #2)             │
 │          (Node.js + Express API Server)                  │
 │                   http://localhost:4000                 │
 │                                                          │
-│  Endpoints:                                              │
+│  REST Endpoints:                                         │
 │  • POST /access-check      - Weryfikacja dostępu        │
 │  • POST /qrcode_generation - Generowanie QR codes       │
 └────────────────────┬────────────────────────────────────┘
                      │
-                     │ PostgreSQL
+                     │ PostgreSQL (pg client)
                      │
 ┌────────────────────┴────────────────────────────────────┐
 │                  WARSTWA BAZY DANYCH                     │
-│            (PostgreSQL + Logika biznesowa)               │
+│                     PostgreSQL                           │
 │              Schemat: access_mgmt                        │
+└──────────────────────────────────────────────────────────┘
+
+
+┌─────────────────────────────────────────────────────────┐
+│           WARSTWA KOMUNIKACJI (Backend #1)              │
+│              Mosquitto MQTT Broker                       │
+│                   mqtt://localhost:1883                 │
+│                                                          │
+│  Topics:                                                 │
+│  • iot/fingerprint/scan   - Odciski palców              │
+│  • iot/rfid/scan          - Karty RFID                  │
+│  • iot/camera/qr          - Kody QR                     │
+│  • iot/door/control       - Sterowanie drzwiami         │
+│  • iot/access/response    - Odpowiedzi dostępu          │
 └────────────────────┬────────────────────────────────────┘
                      │
-                     │ HTTP/UART/Serial
+                     │ MQTT Publish/Subscribe
                      │
 ┌────────────────────┴────────────────────────────────────┐
 │                   WARSTWA URZĄDZEŃ IoT                   │
@@ -79,6 +93,7 @@ System składa się z czterech głównych warstw:
 │   │              │  │              │  │              │ │
 │   │  Fingerprint │  │  RFID Reader │  │   Camera     │ │
 │   │   Module     │  │              │  │  (QR Codes)  │ │
+│   │  MQTT Client │  │  MQTT Client │  │  MQTT Client │ │
 │   └──────────────┘  └──────────────┘  └──────────────┘ │
 └─────────────────────────────────────────────────────────┘
 ```
@@ -192,14 +207,14 @@ backend/
 
 #### Technologie backend
 
-- **Node.js** - środowisko uruchomieniowe
-- **Express 5** - framework webowy
-- **PostgreSQL (pg)** - klient bazy danych
-- **QRCode** - generowanie kodów QR
+- **Node.js** - środowisko uruchomieniowe JavaScript
+- **Express 5** - framework webowy dla REST API
+- **PostgreSQL (pg)** - klient bazy danych PostgreSQL
+- **MQTT.js** - klient MQTT do komunikacji z urządzeniami IoT
+- **QRCode** - generowanie kodów QR w formacie Base64
 - **Nodemailer** - wysyłka powiadomień email
-- **Axios** - komunikacja HTTP z urządzeniami IoT
-- **MQTT** - protokół komunikacji IoT (planowane)
-- **Crypto** - generowanie losowych tokenów
+- **Axios** - klient HTTP
+- **Crypto** - generowanie losowych tokenów bezpieczeństwa
 
 #### Endpointy REST API
 
@@ -330,16 +345,123 @@ const client = new Client({
 await client.connect();
 ```
 
+#### Integracja MQTT
+
+Backend #2 działa jako **MQTT Subscriber/Publisher**, łącząc się z brokerem Mosquitto:
+
+**Subskrybowane topici (odbieranie danych z IoT):**
+```javascript
+const mqtt = require('mqtt');
+const client = mqtt.connect('mqtt://localhost:1883');
+
+client.subscribe('iot/fingerprint/scan');
+client.subscribe('iot/rfid/scan');
+client.subscribe('iot/camera/qr');
+
+client.on('message', async (topic, message) => {
+  const data = JSON.parse(message.toString());
+  // Weryfikacja dostępu w bazie danych
+  const result = await verifyAccess(data);
+  // Publikacja odpowiedzi
+  client.publish('iot/access/response', JSON.stringify(result));
+});
+```
+
+**Publikowane topici (wysyłanie poleceń do IoT):**
+- `iot/access/response` - decyzja allow/deny
+- `iot/door/control` - sterowanie elektrozaczepem
+
 #### Planowane rozszerzenia backendu
 
 - [ ] Middleware autoryzacji JWT
 - [ ] WebSocket dla powiadomień real-time
-- [ ] Integracja MQTT dla komunikacji z IoT
 - [ ] Rate limiting i throttling
 - [ ] Walidacja danych (Joi/Zod)
 - [ ] Logging (Winston/Morgan)
 - [ ] Obsługa sesji użytkowników
 - [ ] API dla rezerwacji biurek
+- [ ] Health check endpoints
+
+---
+
+### Mosquitto MQTT Broker (Backend #1)
+
+Broker MQTT służący jako warstwa komunikacji między urządzeniami IoT a backendem aplikacyjnym.
+
+#### Instalacja Mosquitto
+
+**Ubuntu/Debian:**
+```bash
+sudo apt update
+sudo apt install mosquitto mosquitto-clients
+sudo systemctl enable mosquitto
+sudo systemctl start mosquitto
+```
+
+**macOS:**
+```bash
+brew install mosquitto
+brew services start mosquitto
+```
+
+**Windows:**
+Pobierz instalator z [mosquitto.org](https://mosquitto.org/download/)
+
+#### Konfiguracja
+
+Domyślna lokalizacja: `/etc/mosquitto/mosquitto.conf`
+
+```conf
+# Port MQTT
+listener 1883
+
+# Zezwolenie na anonimowe połączenia (tylko development!)
+allow_anonymous true
+
+# Logi
+log_dest file /var/log/mosquitto/mosquitto.log
+log_type all
+
+# Persistence
+persistence true
+persistence_location /var/lib/mosquitto/
+```
+
+#### Topici MQTT w systemie
+
+| Topic | Kierunek | Publisher | Subscriber | Payload |
+|-------|----------|-----------|------------|---------|
+| `iot/fingerprint/scan` | IoT → Backend | Raspberry Pi | Backend #2 | `{type: "fingerprint", data: "base64...", device_id: "uuid"}` |
+| `iot/rfid/scan` | IoT → Backend | Raspberry Pi | Backend #2 | `{type: "rfid", data: "A1B2C3D4", device_id: "uuid"}` |
+| `iot/camera/qr` | IoT → Backend | Raspberry Pi | Backend #2 | `{type: "qr", data: "token123...", device_id: "uuid"}` |
+| `iot/access/response` | Backend → IoT | Backend #2 | Raspberry Pi | `{status: "allow\|deny", door_id: "uuid", timestamp: "..."}` |
+| `iot/door/control` | Backend → IoT | Backend #2 | Raspberry Pi | `{action: "open\|close\|lock", door_id: "uuid"}` |
+
+#### Testowanie MQTT
+
+**Subskrypcja (odbieranie wiadomości):**
+```bash
+mosquitto_sub -h localhost -t 'iot/#' -v
+```
+
+**Publikacja (wysyłanie wiadomości):**
+```bash
+mosquitto_pub -h localhost -t 'iot/rfid/scan' \
+  -m '{"type":"rfid","data":"A1B2C3D4","device_id":"test-001"}'
+```
+
+#### Monitorowanie brokera
+
+```bash
+# Status usługi
+sudo systemctl status mosquitto
+
+# Logi w czasie rzeczywistym
+tail -f /var/log/mosquitto/mosquitto.log
+
+# Statystyki brokera
+mosquitto_sub -h localhost -t '$SYS/#' -v
+```
 
 ---
 
@@ -563,14 +685,19 @@ Każdy wykryty kod QR jest zapisywany jako:
 - Recharts 3.2
 - Lucide React (ikony)
 
-### Backend
+### Backend #2 (Aplikacyjny)
 - Node.js 18+
 - Express 5.1
 - PostgreSQL Client (pg) 8.16
+- MQTT.js 5.14
 - QRCode 1.5.4
 - Nodemailer 7.0
 - Axios 1.13
-- MQTT 5.14 (planowane)
+
+### Backend #1 (Komunikacja IoT)
+- Mosquitto MQTT Broker 2.0+
+- Port: 1883 (MQTT)
+- Port: 9001 (WebSocket, opcjonalnie)
 
 ### Baza danych
 - PostgreSQL 14+
@@ -587,9 +714,11 @@ Każdy wykryty kod QR jest zapisywany jako:
 - picamera2 (obsługa kamery Pi)
 
 ### Protokoły komunikacji
-- UART (9600-19200 baud)
-- CSI (Camera Serial Interface)
-- REST API (komunikacja frontend-backend)
+- **MQTT** - komunikacja IoT devices ↔ Backend (QoS 0/1/2)
+- **UART** - komunikacja Raspberry Pi ↔ czujniki (9600-19200 baud)
+- **CSI** - komunikacja Raspberry Pi ↔ kamera (Camera Serial Interface)
+- **HTTP/REST API** - komunikacja Frontend ↔ Backend
+- **WebSocket** - powiadomienia real-time (planowane)
 
 ---
 
@@ -627,7 +756,24 @@ CREATE DATABASE access_mgmt;
 \q
 ```
 
-#### 3. Instalacja backendu
+#### 3. Instalacja Mosquitto MQTT Broker (Backend #1)
+
+**Ubuntu/Debian:**
+```bash
+sudo apt update
+sudo apt install mosquitto mosquitto-clients
+sudo systemctl enable mosquitto
+sudo systemctl start mosquitto
+```
+
+**Weryfikacja:**
+```bash
+sudo systemctl status mosquitto
+mosquitto_sub -h localhost -t 'test' &
+mosquitto_pub -h localhost -t 'test' -m 'Hello MQTT'
+```
+
+#### 4. Instalacja backendu Node.js (Backend #2)
 
 ```bash
 cd backend
@@ -637,7 +783,10 @@ npm start
 
 Backend dostępny pod: `http://localhost:4000`
 
-#### 4. Instalacja frontendu
+**Sprawdzenie połączenia MQTT:**
+Backend automatycznie połączy się z brokerem Mosquitto na `mqtt://localhost:1883`
+
+#### 5. Instalacja frontendu
 
 ```bash
 cd frontend
@@ -647,69 +796,182 @@ npm run dev
 
 Frontend dostępny pod: `http://localhost:5173`
 
-#### 5. Konfiguracja Raspberry Pi - Moduł fingerprint
+#### 6. Konfiguracja Raspberry Pi - Moduł fingerprint
 
 ```bash
 cd rpi-zero
 sudo raspi-config  # Włącz UART
-pip3 install pyserial
+pip3 install pyserial paho-mqtt
 python3 fingerprint_module.py  # Test
 ```
 
-#### 6. Konfiguracja Raspberry Pi - Moduł kamery
+#### 7. Konfiguracja Raspberry Pi - Moduł kamery
 
 ```bash
 cd rpi-zero
 sudo apt install python3-opencv python3-pyzbar python3-picamera2 libzbar0
+pip3 install paho-mqtt
 python3 camera_module.py  # Test
+```
+
+#### 8. Konfiguracja klientów MQTT na Raspberry Pi
+
+Każde urządzenie Raspberry Pi musi mieć zainstalowaną bibliotekę MQTT:
+
+```bash
+pip3 install paho-mqtt
+```
+
+**Przykład konfiguracji klienta MQTT w Python:**
+```python
+import paho.mqtt.client as mqtt
+import json
+
+# Połączenie z brokerem
+client = mqtt.Client()
+client.connect("ADRES_IP_BROKERA", 1883, 60)
+
+# Publikacja danych z czytnika RFID
+def publish_rfid_scan(card_id, device_id):
+    payload = {
+        "type": "rfid",
+        "data": card_id,
+        "device_id": device_id
+    }
+    client.publish("iot/rfid/scan", json.dumps(payload))
+
+# Subskrypcja odpowiedzi z backendu
+def on_message(client, userdata, msg):
+    response = json.loads(msg.payload)
+    if response['status'] == 'allow':
+        # Otwórz drzwi
+        open_door()
+    else:
+        # Zablokuj
+        deny_access()
+
+client.subscribe("iot/access/response")
+client.on_message = on_message
+client.loop_forever()
 ```
 
 ---
 
 ### Przepływ danych w systemie
 
-```
-┌─────────────┐
-│  Użytkownik │
-│   (Frontend)│
-└──────┬──────┘
-       │
-       │ 1. Żądanie wygenerowania QR
-       ▼
-┌──────────────────┐
-│   Backend API    │ 2. Generuje token + QR Code
-│  (Node.js)       │
-└──────┬───────────┘
-       │ 3. Zapisuje w bazie
-       ▼
-┌──────────────────┐
-│   PostgreSQL     │
-└──────────────────┘
+#### Scenariusz 1: Generowanie kodu QR (Frontend → Backend → DB)
 
+```
 ┌─────────────────┐
-│  Raspberry Pi   │ 4. Skanuje QR / RFID / Odcisk
-│   (IoT Device)  │
-└──────┬──────────┘
-       │ 5. Wysyła dane do backendu
-       ▼
-┌──────────────────┐
-│   Backend API    │ 6. Weryfikuje uprawnienia
-│  POST /access-   │    w bazie danych
-│       check      │
-└──────┬───────────┘
-       │ 7. Loguje zdarzenie
-       ▼
-┌──────────────────┐
-│   PostgreSQL     │
-│  access_logs     │
-└──────────────────┘
-       │
-       │ 8. Zwraca decyzję allow/deny
-       ▼
+│   Użytkownik    │
+│   (Frontend)    │
+└────────┬────────┘
+         │
+         │ 1. POST /qrcode_generation
+         │    {First_name, Last_name, RFID}
+         ▼
+┌────────────────────┐
+│   Backend #2       │
+│   (Node.js API)    │ 2. Generuje token (32 hex)
+│                    │ 3. Tworzy QR Code (Base64)
+└────────┬───────────┘
+         │
+         │ 4. INSERT INTO qr_codes
+         ▼
+┌────────────────────┐
+│   PostgreSQL       │
+│   (access_mgmt)    │
+└────────────────────┘
+         │
+         │ 5. Zwraca {token, qrCode}
+         ▼
 ┌─────────────────┐
-│  Raspberry Pi   │ 9. Otwiera/Blokuje drzwi
-│ (Door Controller)│
+│   Frontend      │ 6. Wyświetla kod QR
 └─────────────────┘
+```
+
+#### Scenariusz 2: Weryfikacja dostępu (IoT → MQTT → Backend → DB)
+
+```
+┌─────────────────┐
+│  Raspberry Pi   │
+│ (Fingerprint/   │ 1. Skanuje dane uwierzytelniające
+│  RFID/Camera)   │    (odcisk/karta/QR code)
+└────────┬────────┘
+         │
+         │ 2. PUBLISH mqtt://localhost:1883
+         │    Topic: iot/fingerprint/scan
+         │    Payload: {type, data, device_id}
+         ▼
+┌────────────────────────────────────┐
+│      Mosquitto MQTT Broker         │
+│         (Backend #1)               │
+└────────┬───────────────────────────┘
+         │
+         │ 3. SUBSCRIBE & Forward
+         ▼
+┌────────────────────┐
+│   Backend #2       │
+│   (Node.js API)    │ 4. Odbiera wiadomość MQTT
+│                    │ 5. Weryfikuje w bazie:
+│ POST /access-check │    - credentials
+│                    │    - access_policies
+│                    │    - time/day restrictions
+└────────┬───────────┘
+         │
+         │ 6. SELECT FROM users, policies
+         ▼
+┌────────────────────┐
+│   PostgreSQL       │
+│   (access_mgmt)    │
+└────────┬───────────┘
+         │
+         │ 7. Wynik weryfikacji
+         ▼
+┌────────────────────┐
+│   Backend #2       │ 8. INSERT INTO access_logs
+│   (Node.js API)    │    {user_id, action, timestamp}
+└────────┬───────────┘
+         │
+         │ 9. PUBLISH mqtt://localhost:1883
+         │    Topic: iot/access/response
+         │    Payload: {status: "allow|deny", door_id}
+         ▼
+┌────────────────────────────────────┐
+│      Mosquitto MQTT Broker         │
+└────────┬───────────────────────────┘
+         │
+         │ 10. SUBSCRIBE & Receive
+         ▼
+┌─────────────────┐
+│  Raspberry Pi   │
+│ (Door Control)  │ 11. Otwiera/Blokuje drzwi
+└─────────────────┘      Aktywuje elektrozaczep
+```
+
+#### Schemat komunikacji MQTT
+
+```
+                    ┌─────────────────────────┐
+                    │  Mosquitto MQTT Broker  │
+                    │   mqtt://localhost:1883 │
+                    └───────────┬─────────────┘
+                                │
+        ┌───────────────────────┼───────────────────────┐
+        │                       │                       │
+        ▼                       ▼                       ▼
+┌───────────────┐     ┌─────────────────┐     ┌───────────────┐
+│  Publisher:   │     │  Subscriber:    │     │  Subscriber:  │
+│  Raspberry Pi │     │  Backend #2     │     │  Raspberry Pi │
+│               │     │  (Node.js)      │     │  (Door)       │
+│  PUBLISH:     │     │                 │     │               │
+│  - fingerprint│     │  SUBSCRIBE:     │     │  SUBSCRIBE:   │
+│  - rfid       │     │  - iot/+/scan   │     │  - iot/access │
+│  - camera/qr  │     │                 │     │    /response  │
+│               │     │  PUBLISH:       │     │               │
+│               │     │  - iot/access   │     │               │
+│               │     │    /response    │     │               │
+└───────────────┘     └─────────────────┘     └───────────────┘
 ```
 
 ---
@@ -895,27 +1157,3 @@ Projekt edukacyjny - wszelkie prawa zastrzeżone.
 ## Kontakt i wsparcie
 
 W przypadku pytań lub problemów z instalacją prosimy o kontakt z zespołem projektowym.
-
----
-
-**Wersja dokumentacji:** 2.0
-**Data ostatniej aktualizacji:** Październik 2025
-
----
-
-## Changelog
-
-### v2.0 (Październik 2025)
-- Dodano backend API Node.js + Express
-- Implementacja endpointów REST:
-  - `/access-check` - weryfikacja dostępu
-  - `/qrcode_generation` - generowanie kodów QR
-- Integracja z PostgreSQL przez bibliotekę pg
-- Dodano diagramy przepływu danych
-- Rozszerzona dokumentacja architektury systemu
-
-### v1.0 (Październik 2025)
-- Pierwsza wersja dokumentacji
-- Frontend React + Vite
-- Baza danych PostgreSQL
-- Moduły Raspberry Pi (fingerprint, camera)
