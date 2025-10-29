@@ -7,6 +7,7 @@
 3. [Funkcjonalności](#funkcjonalności)
 4. [Komponenty systemu](#komponenty-systemu)
    - [Frontend](#frontend)
+   - [Backend API](#backend-api)
    - [Baza danych PostgreSQL](#baza-danych-postgresql)
    - [Moduły Raspberry Pi](#moduły-raspberry-pi)
 5. [Technologie](#technologie)
@@ -39,22 +40,36 @@ System umożliwia również rezerwację biurek i pomieszczeń oraz zapewnia peł
 
 ## Architektura systemu
 
-System składa się z trzech głównych warstw:
+System składa się z czterech głównych warstw:
 
 ```
 ┌─────────────────────────────────────────────────────────┐
 │                   WARSTWA PREZENTACJI                   │
-│            (React Frontend - Panel Admin)               │
+│               (React Frontend - Panel Admin)            │
+│                   http://localhost:5173                 │
 └────────────────────┬────────────────────────────────────┘
                      │
-                     │ REST API
+                     │ HTTP/REST API
                      │
 ┌────────────────────┴────────────────────────────────────┐
-│                  WARSTWA APLIKACJI                       │
-│              (PostgreSQL + Logika biznesowa)             │
+│                  WARSTWA BACKENDU                        │
+│          (Node.js + Express API Server)                  │
+│                   http://localhost:4000                 │
+│                                                          │
+│  Endpoints:                                              │
+│  • POST /access-check      - Weryfikacja dostępu        │
+│  • POST /qrcode_generation - Generowanie QR codes       │
 └────────────────────┬────────────────────────────────────┘
                      │
-                     │ UART/Serial/Network
+                     │ PostgreSQL
+                     │
+┌────────────────────┴────────────────────────────────────┐
+│                  WARSTWA BAZY DANYCH                     │
+│            (PostgreSQL + Logika biznesowa)               │
+│              Schemat: access_mgmt                        │
+└────────────────────┬────────────────────────────────────┘
+                     │
+                     │ HTTP/UART/Serial
                      │
 ┌────────────────────┴────────────────────────────────────┐
 │                   WARSTWA URZĄDZEŃ IoT                   │
@@ -159,6 +174,172 @@ npm run dev
 ```
 
 Aplikacja dostępna pod adresem: `http://localhost:5173`
+
+---
+
+### Backend API
+
+Serwer API zbudowany w **Node.js** z frameworkiem **Express**, odpowiedzialny za obsługę logiki biznesowej, komunikację z bazą danych oraz generowanie kodów QR.
+
+#### Struktura backendu
+
+```
+backend/
+├── server.js        # Główny plik serwera
+├── package.json     # Zależności i konfiguracja
+└── .gitignore       # Pliki ignorowane przez Git
+```
+
+#### Technologie backend
+
+- **Node.js** - środowisko uruchomieniowe
+- **Express 5** - framework webowy
+- **PostgreSQL (pg)** - klient bazy danych
+- **QRCode** - generowanie kodów QR
+- **Nodemailer** - wysyłka powiadomień email
+- **Axios** - komunikacja HTTP z urządzeniami IoT
+- **MQTT** - protokół komunikacji IoT (planowane)
+- **Crypto** - generowanie losowych tokenów
+
+#### Endpointy REST API
+
+##### 1. POST `/access-check`
+
+Weryfikacja uprawnień dostępu użytkownika na podstawie danych z urządzenia IoT.
+
+**Request Body:**
+```json
+{
+  "type": "rfid|qrcode|biometry",
+  "data": "...",
+  "door_id": "uuid"
+}
+```
+
+**Response:**
+```json
+{
+  "status": "allow|deny",
+  "door_id": "uuid"
+}
+```
+
+**Opis:**
+- Przyjmuje dane uwierzytelniające z urządzeń IoT (RFID, QR, odcisk palca)
+- Weryfikuje uprawnienia w bazie danych
+- Sprawdza polityki dostępu (czas, dzień tygodnia, lokalizacja)
+- Loguje zdarzenie w tabeli `access_logs`
+- Zwraca decyzję: `allow` lub `deny`
+
+**Przykład użycia (axios):**
+```javascript
+const axios = require('axios');
+
+axios.post('http://localhost:4000/access-check', {
+  type: 'rfid',
+  data: 'A1B2C3D4',
+  door_id: '550e8400-e29b-41d4-a716-446655440000'
+})
+.then(res => console.log(res.data))
+.catch(err => console.error(err));
+```
+
+---
+
+##### 2. POST `/qrcode_generation`
+
+Generowanie tymczasowych kodów QR dla użytkowników (goście, rezerwacje).
+
+**Request Body:**
+```json
+{
+  "RFID": "hex",
+  "First_name": "string",
+  "Last_name": "string"
+}
+```
+
+**Response:**
+```json
+{
+  "token": "32-znakowy hexadecymalny token",
+  "qrCode": "data:image/png;base64,iVBORw0KG..."
+}
+```
+
+**Opis:**
+- Generuje losowy 32-znakowy token bezpieczeństwa
+- Łączy dane użytkownika z tokenem
+- Tworzy kod QR w formacie Data URL (Base64)
+- Wyświetla kod QR w terminalu (dla testów)
+- Zapisuje token w bazie danych z czasem ważności
+
+**Przykład użycia (axios):**
+```javascript
+axios.post('http://localhost:4000/qrcode_generation', {
+  RFID: 'A1B2C3D4',
+  First_name: 'Jan',
+  Last_name: 'Kowalski'
+})
+.then(res => {
+  console.log('Token:', res.data.token);
+  // Wyświetl kod QR w aplikacji
+  document.getElementById('qr-img').src = res.data.qrCode;
+})
+.catch(err => console.error(err));
+```
+
+**Format danych w QR Code:**
+```json
+{
+  "RFID": "A1B2C3D4",
+  "First_name": "Jan",
+  "Last_name": "Kowalski",
+  "token": "a1b2c3d4e5f6789012345678901234567890abcd"
+}
+```
+
+---
+
+#### Uruchomienie backendu
+
+```bash
+cd backend
+npm install
+npm start
+```
+
+Serwer dostępny pod adresem: `http://localhost:4000`
+
+#### Połączenie z bazą danych
+
+Backend łączy się z PostgreSQL za pomocą biblioteki `pg`:
+
+```javascript
+import psql from 'pg';
+const { Client } = psql;
+
+const client = new Client({
+  host: 'localhost',
+  port: 5432,
+  database: 'access_mgmt',
+  user: 'postgres',
+  password: 'password'
+});
+
+await client.connect();
+```
+
+#### Planowane rozszerzenia backendu
+
+- [ ] Middleware autoryzacji JWT
+- [ ] WebSocket dla powiadomień real-time
+- [ ] Integracja MQTT dla komunikacji z IoT
+- [ ] Rate limiting i throttling
+- [ ] Walidacja danych (Joi/Zod)
+- [ ] Logging (Winston/Morgan)
+- [ ] Obsługa sesji użytkowników
+- [ ] API dla rezerwacji biurek
 
 ---
 
@@ -382,7 +563,16 @@ Każdy wykryty kod QR jest zapisywany jako:
 - Recharts 3.2
 - Lucide React (ikony)
 
-### Backend / Baza danych
+### Backend
+- Node.js 18+
+- Express 5.1
+- PostgreSQL Client (pg) 8.16
+- QRCode 1.5.4
+- Nodemailer 7.0
+- Axios 1.13
+- MQTT 5.14 (planowane)
+
+### Baza danych
 - PostgreSQL 14+
 - Rozszerzenia: `citext`, `pgcrypto`
 - Funkcje wyzwalające (triggers)
@@ -437,7 +627,17 @@ CREATE DATABASE access_mgmt;
 \q
 ```
 
-#### 3. Instalacja frontendu
+#### 3. Instalacja backendu
+
+```bash
+cd backend
+npm install
+npm start
+```
+
+Backend dostępny pod: `http://localhost:4000`
+
+#### 4. Instalacja frontendu
 
 ```bash
 cd frontend
@@ -447,7 +647,7 @@ npm run dev
 
 Frontend dostępny pod: `http://localhost:5173`
 
-#### 4. Konfiguracja Raspberry Pi - Moduł fingerprint
+#### 5. Konfiguracja Raspberry Pi - Moduł fingerprint
 
 ```bash
 cd rpi-zero
@@ -456,12 +656,60 @@ pip3 install pyserial
 python3 fingerprint_module.py  # Test
 ```
 
-#### 5. Konfiguracja Raspberry Pi - Moduł kamery
+#### 6. Konfiguracja Raspberry Pi - Moduł kamery
 
 ```bash
 cd rpi-zero
 sudo apt install python3-opencv python3-pyzbar python3-picamera2 libzbar0
 python3 camera_module.py  # Test
+```
+
+---
+
+### Przepływ danych w systemie
+
+```
+┌─────────────┐
+│  Użytkownik │
+│   (Frontend)│
+└──────┬──────┘
+       │
+       │ 1. Żądanie wygenerowania QR
+       ▼
+┌──────────────────┐
+│   Backend API    │ 2. Generuje token + QR Code
+│  (Node.js)       │
+└──────┬───────────┘
+       │ 3. Zapisuje w bazie
+       ▼
+┌──────────────────┐
+│   PostgreSQL     │
+└──────────────────┘
+
+┌─────────────────┐
+│  Raspberry Pi   │ 4. Skanuje QR / RFID / Odcisk
+│   (IoT Device)  │
+└──────┬──────────┘
+       │ 5. Wysyła dane do backendu
+       ▼
+┌──────────────────┐
+│   Backend API    │ 6. Weryfikuje uprawnienia
+│  POST /access-   │    w bazie danych
+│       check      │
+└──────┬───────────┘
+       │ 7. Loguje zdarzenie
+       ▼
+┌──────────────────┐
+│   PostgreSQL     │
+│  access_logs     │
+└──────────────────┘
+       │
+       │ 8. Zwraca decyzję allow/deny
+       ▼
+┌─────────────────┐
+│  Raspberry Pi   │ 9. Otwiera/Blokuje drzwi
+│ (Door Controller)│
+└─────────────────┘
 ```
 
 ---
@@ -590,13 +838,32 @@ iot/
 ├── frontend/                    # Aplikacja React
 │   ├── src/
 │   │   ├── components/         # Komponenty UI
+│   │   │   ├── Layout.jsx
+│   │   │   ├── Navbar.jsx
+│   │   │   ├── Sidebar.jsx
+│   │   │   └── ProtectedRoute.jsx
 │   │   ├── pages/              # Widoki aplikacji
+│   │   │   ├── Dashboard.jsx
+│   │   │   ├── Users.jsx
+│   │   │   ├── AddUser.jsx
+│   │   │   ├── Rooms.jsx
+│   │   │   ├── QRCodes.jsx
+│   │   │   ├── Logs.jsx
+│   │   │   ├── Settings.jsx
+│   │   │   └── Login.jsx
 │   │   ├── assets/             # Zasoby statyczne
 │   │   ├── App.jsx
 │   │   └── main.jsx
 │   ├── public/
+│   │   └── logov2.svg
 │   ├── package.json
+│   ├── vite.config.js
 │   └── README.md
+│
+├── backend/                     # Serwer API Node.js
+│   ├── server.js               # Główny plik serwera Express
+│   ├── package.json            # Zależności backendu
+│   └── .gitignore
 │
 ├── postgresql/                  # Schemat bazy danych
 │   ├── access_mgmt.sql         # Definicje tabel, funkcji, triggerów
@@ -631,5 +898,24 @@ W przypadku pytań lub problemów z instalacją prosimy o kontakt z zespołem pr
 
 ---
 
-**Wersja dokumentacji:** 1.0
+**Wersja dokumentacji:** 2.0
 **Data ostatniej aktualizacji:** Październik 2025
+
+---
+
+## Changelog
+
+### v2.0 (Październik 2025)
+- Dodano backend API Node.js + Express
+- Implementacja endpointów REST:
+  - `/access-check` - weryfikacja dostępu
+  - `/qrcode_generation` - generowanie kodów QR
+- Integracja z PostgreSQL przez bibliotekę pg
+- Dodano diagramy przepływu danych
+- Rozszerzona dokumentacja architektury systemu
+
+### v1.0 (Październik 2025)
+- Pierwsza wersja dokumentacji
+- Frontend React + Vite
+- Baza danych PostgreSQL
+- Moduły Raspberry Pi (fingerprint, camera)
