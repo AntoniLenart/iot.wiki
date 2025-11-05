@@ -175,10 +175,12 @@ frontend/
 
 - **React 19** - framework UI
 - **React Router 7** - routing
+- **Axios 1.13** - klient HTTP do komunikacji z backend API
 - **Tailwind CSS 4** - stylowanie
 - **Lucide React** - ikony
 - **Recharts** - wykresy i wizualizacje
 - **Vite 7** - narzędzie budujące
+- **vite-plugin-svgr** - import SVG jako React komponenty
 
 #### Uruchomienie frontend
 
@@ -200,8 +202,10 @@ Serwer API zbudowany w **Node.js** z frameworkiem **Express**, odpowiedzialny za
 
 ```
 backend/
-├── server.js        # Główny plik serwera
+├── server.js        # Główny plik serwera Express
+├── database.js      # REST API routes + PostgreSQL connection pool
 ├── package.json     # Zależności i konfiguracja
+├── .env             # Zmienne środowiskowe (DATABASE_URL, Mailgun)
 └── .gitignore       # Pliki ignorowane przez Git
 ```
 
@@ -209,110 +213,235 @@ backend/
 
 - **Node.js** - środowisko uruchomieniowe JavaScript
 - **Express 5** - framework webowy dla REST API
-- **PostgreSQL (pg)** - klient bazy danych PostgreSQL
+- **PostgreSQL (pg Pool)** - pool połączeń z bazą danych
 - **MQTT.js** - klient MQTT do komunikacji z urządzeniami IoT
-- **QRCode** - generowanie kodów QR w formacie Base64
-- **Nodemailer** - wysyłka powiadomień email
-- **Axios** - klient HTTP
-- **Crypto** - generowanie losowych tokenów bezpieczeństwa
+- **QRCode** - generowanie kodów QR (Data URL, Buffer, Terminal)
+- **Nodemailer** - wysyłka powiadomień email przez SMTP
+- **Mailgun** - serwis SMTP do wysyłki emaili
+- **Crypto (scrypt)** - hashowanie haseł, generowanie tokenów
+- **CORS** - Cross-Origin Resource Sharing
+- **Express Rate Limit** - ograniczanie liczby żądań (100/15min)
+- **Dotenv** - zarządzanie zmiennymi środowiskowymi
 
 #### Endpointy REST API
 
-##### 1. POST `/access-check`
+##### Autentykacja
 
-Weryfikacja uprawnień dostępu użytkownika na podstawie danych z urządzenia IoT.
+###### POST `/login`
+Uwierzytelnianie użytkownika przy użyciu email i hasła.
 
-**Request Body:**
+**Request:**
 ```json
 {
-  "type": "rfid|qrcode|biometry",
-  "data": "...",
-  "door_id": "uuid"
+  "email": "admin@example.com",
+  "password": "haslo123"
+}
+```
+
+**Response (200):**
+```json
+{
+  "user": {
+    "user_id": "uuid",
+    "email": "admin@example.com",
+    "first_name": "Jan",
+    "last_name": "Kowalski",
+    "user_type": "admin"
+  }
+}
+```
+
+**Funkcje:**
+- Weryfikacja hasła z użyciem crypto.scrypt
+- Logowanie próby logowania w tabeli `admin_audit`
+- Rate limiting: 100 żądań / 15 minut
+
+---
+
+###### POST `/logout`
+Wylogowanie użytkownika i zapis w audycie.
+
+**Request:**
+```json
+{
+  "user_id": "uuid"
 }
 ```
 
 **Response:**
 ```json
 {
-  "status": "allow|deny",
-  "door_id": "uuid"
+  "ok": true
 }
-```
-
-**Opis:**
-- Przyjmuje dane uwierzytelniające z urządzeń IoT (RFID, QR, odcisk palca)
-- Weryfikuje uprawnienia w bazie danych
-- Sprawdza polityki dostępu (czas, dzień tygodnia, lokalizacja)
-- Loguje zdarzenie w tabeli `access_logs`
-- Zwraca decyzję: `allow` lub `deny`
-
-**Przykład użycia (axios):**
-```javascript
-const axios = require('axios');
-
-axios.post('http://localhost:4000/access-check', {
-  type: 'rfid',
-  data: 'A1B2C3D4',
-  door_id: '550e8400-e29b-41d4-a716-446655440000'
-})
-.then(res => console.log(res.data))
-.catch(err => console.error(err));
 ```
 
 ---
 
-##### 2. POST `/qrcode_generation`
+##### Kody QR
 
-Generowanie tymczasowych kodów QR dla użytkowników (goście, rezerwacje).
+###### POST `/qrcode_generation`
+Generowanie tymczasowych kodów QR z wysyłką na email.
 
-**Request Body:**
+**Request:**
 ```json
 {
-  "RFID": "hex",
-  "First_name": "string",
-  "Last_name": "string"
+  "credential_id": "uuid",
+  "valid_from": "2025-11-05T10:00:00Z",
+  "valid_until": "2025-11-05T18:00:00Z",
+  "usage_limit": 1,
+  "email": "guest@example.com",
+  "recipient_info": "Jan Kowalski - Gość",
+  "metadata": {},
+  "issued_by": "uuid"
 }
 ```
+
+**Response (201):**
+```json
+{
+  "token": "a1b2c3d4e5f6...",
+  "qrCode": "data:image/png;base64,iVBORw0KG...",
+  "qr_record": {
+    "qr_code_id": "uuid",
+    "code": "data:image...",
+    "valid_until": "2025-11-05T18:00:00Z"
+  }
+}
+```
+
+**Funkcje:**
+- Generuje 32-znakowy hexadecymalny token
+- Tworzy kod QR (Data URL + Buffer + Terminal)
+- **Zapisuje w bazie**: tabela `qr_codes`
+- **Wysyła email** z kodem QR jako inline image (Mailgun SMTP)
+- Wyświetla QR w terminalu serwera
+
+---
+
+##### Zarządzanie użytkownikami (`/api/v1/users/*`)
+
+###### GET `/api/v1/users/list`
+Lista wszystkich użytkowników.
 
 **Response:**
 ```json
 {
-  "token": "32-znakowy hexadecymalny token",
-  "qrCode": "data:image/png;base64,iVBORw0KG..."
+  "users": [
+    {
+      "user_id": "uuid",
+      "first_name": "Jan",
+      "last_name": "Kowalski",
+      "email": "jan@example.com",
+      "user_type": "employee"
+    }
+  ]
 }
 ```
 
-**Opis:**
-- Generuje losowy 32-znakowy token bezpieczeństwa
-- Łączy dane użytkownika z tokenem
-- Tworzy kod QR w formacie Data URL (Base64)
-- Wyświetla kod QR w terminalu (dla testów)
-- Zapisuje token w bazie danych z czasem ważności
+---
 
-**Przykład użycia (axios):**
-```javascript
-axios.post('http://localhost:4000/qrcode_generation', {
-  RFID: 'A1B2C3D4',
-  First_name: 'Jan',
-  Last_name: 'Kowalski'
-})
-.then(res => {
-  console.log('Token:', res.data.token);
-  // Wyświetl kod QR w aplikacji
-  document.getElementById('qr-img').src = res.data.qrCode;
-})
-.catch(err => console.error(err));
-```
+###### POST `/api/v1/users/create`
+Tworzenie nowego użytkownika z hashowaniem hasła.
 
-**Format danych w QR Code:**
+**Request:**
 ```json
 {
-  "RFID": "A1B2C3D4",
-  "First_name": "Jan",
-  "Last_name": "Kowalski",
-  "token": "a1b2c3d4e5f6789012345678901234567890abcd"
+  "first_name": "Jan",
+  "last_name": "Kowalski",
+  "email": "jan@example.com",
+  "phone": "+48123456789",
+  "password": "haslo123",
+  "user_type": "employee",
+  "department": "IT",
+  "employee_number": "EMP001"
 }
 ```
+
+**Response (201):**
+```json
+{
+  "user": {
+    "user_id": "uuid",
+    "first_name": "Jan",
+    "created_at": "2025-11-05T12:00:00Z"
+  }
+}
+```
+
+**Funkcje:**
+- Hashowanie hasła: `crypto.scrypt(password, salt, 64)`
+- Format: `salt:hash`
+
+---
+
+###### PATCH `/api/v1/users/update`
+Aktualizacja danych użytkownika.
+
+**Request:**
+```json
+{
+  "user_id": "uuid",
+  "email": "newemail@example.com",
+  "password": "nowehaslo",
+  "is_active": false
+}
+```
+
+---
+
+###### POST `/api/v1/users/remove`
+Usuwanie użytkownika.
+
+**Request:**
+```json
+{
+  "user_id": "uuid"
+}
+```
+
+---
+
+###### GET `/api/v1/users/get?user_id=uuid`
+Pobieranie szczegółów użytkownika.
+
+---
+
+##### Zarządzanie urządzeniami (`/api/v1/devices/*`)
+
+Analogicznie do users:
+- `GET /api/v1/devices/list`
+- `POST /api/v1/devices/create`
+- `PATCH /api/v1/devices/update`
+- `POST /api/v1/devices/remove`
+- `GET /api/v1/devices/get?device_id=uuid`
+
+##### Inne endpointy w `/api/v1/`:
+
+- **Buildings**: `/buildings/*` (list, create, update, remove, get)
+- **Rooms**: `/rooms/*`
+- **Doors**: `/doors/*`
+- **Desks**: `/desks/*`
+- **Credentials**: `/credentials/*`
+- **RFID Cards**: `/rfid_cards/*`
+- **Biometric Templates**: `/biometric_templates/*`
+- **QR Codes**: `/qr_codes/*` (list, get, update, remove)
+- **Reservations**: `/reservations/*`
+- **Access Logs**: `/access_logs/*`
+- **Access Groups**: `/access_groups/*`
+- **Access Policies**: `/access_policies/*`
+- **Policy Rooms**: `/policy_rooms/*`
+- **Policy Doors**: `/policy_doors/*`
+- **Policy Days**: `/policy_days/*`
+- **Policy Time Ranges**: `/policy_time_ranges/*`
+- **Group Policies**: `/group_policies/*`
+- **User Access Groups**: `/user_access_groups/*`
+- **Credential Policies**: `/credential_policies/*`
+- **Events**: `/events/*`
+- **Admin Audit**: `/admin_audit/*`
+
+**Wszystkie endpointy w `/api/v1/` są chronione:**
+- Rate limiting: 100 żądań / 15 minut
+- Middleware `ensureJson`: wymaga Content-Type: application/json
 
 ---
 
@@ -328,22 +457,39 @@ Serwer dostępny pod adresem: `http://localhost:4000`
 
 #### Połączenie z bazą danych
 
-Backend łączy się z PostgreSQL za pomocą biblioteki `pg`:
+Backend wykorzystuje **Connection Pool** z biblioteki `pg` dla lepszej wydajności:
 
 ```javascript
-import psql from 'pg';
-const { Client } = psql;
+// database.js
+import pkg from 'pg';
+const { Pool } = pkg;
 
-const client = new Client({
-  host: 'localhost',
-  port: 5432,
-  database: 'access_mgmt',
-  user: 'postgres',
-  password: 'password'
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 10, // maksymalnie 10 połączeń w pool
+  ssl: { rejectUnauthorized: false }
 });
 
-await client.connect();
+// Przykładowe zapytanie
+const result = await pool.query('SELECT * FROM access_mgmt.users');
 ```
+
+#### Konfiguracja środowiskowa (.env)
+
+```bash
+# Plik: backend/.env
+
+# PostgreSQL Connection
+DATABASE_URL=postgresql://user:password@localhost:5432/access_mgmt
+
+# Mailgun SMTP (wysyłka emaili z QR codes)
+MAILGUN_HOST=smtp.mailgun.org
+MAILGUN_PORT=587
+MAILGUN_USER=postmaster@sandbox...mailgun.org
+MAILGUN_PASS=your-smtp-password
+```
+
+**Ważne:** Plik `.env` jest dodany do `.gitignore` i nie powinien być commitowany!
 
 #### Integracja MQTT
 
@@ -371,15 +517,90 @@ client.on('message', async (topic, message) => {
 - `iot/access/response` - decyzja allow/deny
 - `iot/door/control` - sterowanie elektrozaczepem
 
+#### Bezpieczeństwo backendu
+
+**Hashowanie haseł (crypto.scrypt):**
+```javascript
+// Hashowanie przy rejestracji
+const hashPassword = (password) => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      resolve(salt + ':' + derivedKey.toString('hex'));
+    });
+  });
+};
+
+// Weryfikacja przy logowaniu
+const verifyPassword = (password, hash) => {
+  const [salt, key] = hash.split(':');
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      resolve(key === derivedKey.toString('hex'));
+    });
+  });
+};
+```
+
+**Rate Limiting:**
+- 100 żądań na IP w ciągu 15 minut
+- Dotyczy endpointów: `/login`, `/logout`, `/api/v1/*`
+- Błąd 429: "Too many requests from this IP, please try again later."
+
+**CORS:**
+- Włączony dla wszystkich źródeł (development)
+- W produkcji należy ograniczyć do konkretnych domen
+
+**Content-Type Validation:**
+- Middleware `ensureJson` wymaga `Content-Type: application/json`
+- Błąd 415: "Content-Type must be application/json"
+
+**Audit Logging:**
+- Wszystkie operacje logowania/wylogowania zapisywane w `admin_audit`
+- Zawiera: IP, timestamp, user_id, action, details
+
+#### Integracja Email (Nodemailer + Mailgun)
+
+**Wysyłka QR Code przez email:**
+```javascript
+async function sendEmailWithQR(toEmail, qrBuffer) {
+  const transporter = nodemailer.createTransport({
+    host: process.env.MAILGUN_HOST,
+    port: process.env.MAILGUN_PORT,
+    auth: {
+      user: process.env.MAILGUN_USER,
+      pass: process.env.MAILGUN_PASS
+    }
+  });
+
+  await transporter.sendMail({
+    from: '"QR Bot" <no-reply@sandbox...mailgun.org>',
+    to: toEmail,
+    subject: 'Your generated QR code',
+    html: '<h2>Hello!</h2><img src="cid:qrcode_cid" />',
+    attachments: [{
+      filename: 'qrcode.png',
+      content: qrBuffer,
+      cid: 'qrcode_cid' // inline image
+    }]
+  });
+}
+```
+
 #### Planowane rozszerzenia backendu
 
+- [x] Rate limiting i throttling ✅
+- [x] Hashowanie haseł (crypto.scrypt) ✅
+- [x] CORS middleware ✅
+- [x] Email notifications (Mailgun) ✅
+- [x] Kompletne REST API CRUD ✅
 - [ ] Middleware autoryzacji JWT
 - [ ] WebSocket dla powiadomień real-time
-- [ ] Rate limiting i throttling
 - [ ] Walidacja danych (Joi/Zod)
 - [ ] Logging (Winston/Morgan)
-- [ ] Obsługa sesji użytkowników
-- [ ] API dla rezerwacji biurek
+- [ ] Obsługa sesji użytkowników (session store)
 - [ ] Health check endpoints
 
 ---
@@ -479,7 +700,8 @@ Rozbudowana baza danych zaprojektowana z myślą o bezpieczeństwie i skalowalno
 
 ##### Użytkownicy i grupy
 - `users` - dane użytkowników (pracownicy, goście, serwis, administratorzy)
-- `access_groups` - grupy dostępowe
+  - **Nowe pole**: `password_hash` (TEXT) - hash hasła w formacie `salt:hash`
+- `access_groups` - grupy dostępowe (user_groups w bazie)
 - `user_access_groups` - powiązania N-M między użytkownikami a grupami
 
 ##### Infrastruktura
@@ -494,6 +716,13 @@ Rozbudowana baza danych zaprojektowana z myślą o bezpieczeństwie i skalowalno
 - `rfid_cards` - karty RFID z historią wydań
 - `biometric_templates` - zaszyfrowane szablony odcisków palców
 - `qr_codes` - tymczasowe kody QR z czasem ważności
+  - **Uwaga**: Może być powiązany z `credential_id` lub działać jako standalone (dla gości)
+  - `usage_count` - licznik użyć (aktualizowany po każdym użyciu)
+  - `recipient_info` - informacje o odbiorcy (dla osób zewnętrznych bez konta)
+  - Trigger `set_credential_inactive_on_qr_invalid` automatycznie dezaktywuje credential gdy:
+    - `is_active = false`
+    - `valid_until <= now()`
+    - `usage_count >= usage_limit`
 
 ##### Polityki dostępu
 Hierarchiczna struktura polityk:
@@ -511,6 +740,10 @@ access_policies
 - `policy_days` - dni tygodnia (0=niedziela, 6=sobota)
 - `policy_time_ranges` - przedziały czasowe (start_time, end_time)
 - `group_policies` - powiązanie grup z politykami
+- `credential_policies` - przypisanie polityk bezpośrednio do credentiali
+  - Przeznaczone dla credentiali **zewnętrznych** (bez `user_id`)
+  - Trigger `validate_credential_policy_external` blokuje przypisania dla credentiali z `user_id`
+  - Kolumny: `credential_id`, `policy_id`, `assigned_by`, `valid_from`, `valid_until`
 
 ##### Rezerwacje
 - `reservations` - rezerwacje biurek i pomieszczeń
@@ -680,19 +913,25 @@ Każdy wykryty kod QR jest zapisywany jako:
 ### Frontend
 - React 19.1
 - React Router 7.9
+- Axios 1.13.2 (HTTP client)
 - Tailwind CSS 4.1
 - Vite 7.1
 - Recharts 3.2
 - Lucide React (ikony)
+- vite-plugin-svgr 4.5
 
 ### Backend #2 (Aplikacyjny)
 - Node.js 18+
 - Express 5.1
-- PostgreSQL Client (pg) 8.16
+- PostgreSQL Client (pg Pool) 8.16
 - MQTT.js 5.14
 - QRCode 1.5.4
 - Nodemailer 7.0
-- Axios 1.13
+- Mailgun (SMTP service)
+- Crypto (scrypt hashing)
+- CORS 2.8
+- Express Rate Limit 8.2
+- Dotenv 17.2
 
 ### Backend #1 (Komunikacja IoT)
 - Mosquitto MQTT Broker 2.0+
@@ -775,16 +1014,44 @@ mosquitto_pub -h localhost -t 'test' -m 'Hello MQTT'
 
 #### 4. Instalacja backendu Node.js (Backend #2)
 
+**Krok 1: Utwórz plik `.env`**
 ```bash
 cd backend
+touch .env
+```
+
+**Krok 2: Edytuj `.env` i dodaj konfigurację:**
+```bash
+# PostgreSQL
+DATABASE_URL=postgresql://user:password@localhost:5432/access_mgmt
+
+# Mailgun SMTP (opcjonalne - do wysyłki QR codes)
+MAILGUN_HOST=smtp.mailgun.org
+MAILGUN_PORT=587
+MAILGUN_USER=postmaster@sandbox...mailgun.org
+MAILGUN_PASS=twoje-haslo-smtp
+```
+
+**Krok 3: Zainstaluj zależności i uruchom:**
+```bash
 npm install
 npm start
 ```
 
 Backend dostępny pod: `http://localhost:4000`
 
-**Sprawdzenie połączenia MQTT:**
-Backend automatycznie połączy się z brokerem Mosquitto na `mqtt://localhost:1883`
+**Sprawdzenie połączenia:**
+- PostgreSQL: Backend automatycznie połączy się z bazą przez CONNECTION_STRING
+- MQTT: Połączenie z brokerem Mosquitto na `mqtt://localhost:1883`
+
+**Testowanie API:**
+```bash
+# Test połączenia
+curl http://localhost:4000
+
+# Test endpointu users
+curl http://localhost:4000/api/v1/users/list
+```
 
 #### 5. Instalacja frontendu
 
@@ -1157,3 +1424,4 @@ Projekt edukacyjny - wszelkie prawa zastrzeżone.
 ## Kontakt i wsparcie
 
 W przypadku pytań lub problemów z instalacją prosimy o kontakt z zespołem projektowym.
+
