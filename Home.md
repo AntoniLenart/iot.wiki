@@ -1168,7 +1168,7 @@ client.loop_forever()
          │
          │ 2. PUBLISH mqtt://localhost:1883
          │    Topic: iot/fingerprint/scan
-         │    Payload: {type, data, device_id}
+         │    Payload: {type, data, device_id}.
          ▼
 ┌────────────────────────────────────┐
 │      Mosquitto MQTT Broker         │
